@@ -1,7 +1,7 @@
 {
   "name": "deepseek-desk",
   "productName": "DeepSeek Desk",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Minimal chat + local agent for chat.deepseek.com",
   "main": "main.js",
   "private": true

@@ -7,7 +7,11 @@ const { spawn, execFile } = require('node:child_process');
 
 const MAX_OUT = 4000;
 const FULL_CAP = 200000;
-const INLINE_LIMIT = 6000;
+// How long to keep pressing send while DeepSeek is still uploading an attachment.
+const UPLOAD_WAIT_RAW = Number(process.env.DS_UPLOAD_WAIT || 180000);
+const UPLOAD_WAIT =
+  Number.isFinite(UPLOAD_WAIT_RAW) && UPLOAD_WAIT_RAW > 0 ? UPLOAD_WAIT_RAW : 180000;
+const UPLOAD_RETRY = 2000;
 const TIMEOUT = 120000;
 // Only blocks the model explicitly labels as a shell. Unlabelled blocks are often
 // sample output or a config file, and `console` blocks mix "$ " prompts with
@@ -366,10 +370,10 @@ async function textareaEmpty() {
 
 // Did our message actually land in the transcript?
 async function echoed(text) {
-  const want = JSON.stringify(text.slice(0, 80));
+  const want = JSON.stringify(text.trim().slice(0, 80));
   return evalIn(`(() => {
     const nodes = [...document.querySelectorAll('.fbb737a4')].slice(-3);
-    return nodes.some((n) => (n.innerText || '').trim().startsWith(${want}));
+    return nodes.some((n) => (n.innerText || '').includes(${want}));
   })()`);
 }
 
@@ -464,24 +468,46 @@ async function deliverNow(text, file = null) {
     const ok = await evalIn(FILL(text));
     if (!ok) throw new Error('Not signed in to DeepSeek');
     await sleep(120);
-    await evalIn(ENTER);
-    await sleep(500);
 
-    // Enter was swallowed (e.g. focus on a button): click the real send control.
-    if (!(await textareaEmpty())) {
-      await evalIn(`(() => {
-        const btn = document.querySelector('.ds-button.ds-button--primary.ds-button--circle');
-        if (btn && !String(btn.className).includes('ds-button--disabled')) { btn.click(); return true; }
-        return false;
-      })()`);
-      await sleep(400);
+    // Press send until DeepSeek takes it. While an attachment is still
+    // uploading, Enter is ignored and the text just sits in the composer; that
+    // used to count as a failed attempt (and after 4 of them, a lost batch).
+    // Now: wait 2 s and press again, for as long as the upload can take.
+    const t0 = Date.now();
+    let submitted = false;
+    for (let tries = 1; ; tries++) {
+      await evalIn(ENTER);
+      await sleep(500);
+      if (!(await textareaEmpty())) {
+        // Enter was swallowed (e.g. focus on a button): click the real send control.
+        await evalIn(`(() => {
+          const btn = document.querySelector('.ds-button.ds-button--primary.ds-button--circle');
+          if (btn && !String(btn.className).includes('ds-button--disabled')) { btn.click(); return true; }
+          return false;
+        })()`);
+        await sleep(400);
+      }
+      if (await textareaEmpty()) {
+        submitted = true;
+        break;
+      }
+      const waited = Date.now() - t0;
+      if (!file || waited >= UPLOAD_WAIT) break;
+      if (tries === 1 || tries % 5 === 0) {
+        announce({
+          kind: 'wait',
+          message: `File still uploading — retrying send every ${UPLOAD_RETRY / 1000}s (${Math.round(waited / 1000)}s so far)`,
+        });
+      }
+      await sleep(UPLOAD_RETRY);
     }
 
     // Accepted = our text shows up, or the transcript gained a user bubble.
-    // Both are checked over a long window: a slow queued turn used to look like
-    // a failure, and the retry posted the same message twice.
+    // Once the composer emptied, DeepSeek has the message: wait much longer for
+    // it to show instead of posting it a second time.
     let landed = false;
-    for (let i = 0; i < 25; i++) {
+    const checks = submitted ? 75 : 10;
+    for (let i = 0; i < checks; i++) {
       if ((await echoed(text)) || (before >= 0 && (await countUsers()) > before)) {
         landed = true;
         break;
@@ -613,13 +639,6 @@ function fence(text) {
   return '`'.repeat(Math.max(3, longest + 1));
 }
 
-function inlineCode(s) {
-  const t = String(s).replace(/\n/g, ' ');
-  const longest = Math.max(0, ...[...t.matchAll(/`+/g)].map((m) => m[0].length));
-  const f = '`'.repeat(longest + 1);
-  return longest ? `${f} ${t} ${f}` : `${f}${t}${f}`;
-}
-
 function fenced(label, text) {
   const f = fence(text);
   return `\n\n${label}:\n${f}\n${text}\n${f}`;
@@ -742,25 +761,20 @@ function summaryLine(results) {
     : `All ${results.length} command${results.length === 1 ? '' : 's'} finished.`;
 }
 
-// One message with every result, instead of N messages one after another —
-// the burst is what made DeepSeek throttle us mid-run.
-function formatBatch(results) {
-  const parts = [summaryLine(results)];
-  results.forEach((r, i) => {
-    const head = `\n\n### ${i + 1}. ${inlineCode(labelOf(r.code))}\n`;
-    if (r.blocked) {
-      parts.push(head + `BLOCKED — ${r.blocked}. Not executed; a human has to run this.`);
-      return;
-    }
-    let body = head + `exit ${r.res.code} in ${r.res.ms}ms`;
-    if (r.res.timedOut) body += ` (killed after the ${TIMEOUT / 1000}s timeout)`;
-    if (r.res.fullOut) body += fenced('stdout', r.res.fullOut);
-    if (r.res.fullErr) body += fenced('stderr', r.res.fullErr);
-    if (!r.res.fullOut && !r.res.fullErr) body += '\n\n(no output)';
-    if (r.res.fullCut) body += `\n(output cut at ${FULL_CAP} chars)`;
-    parts.push(body);
+// The chat message that goes with the file: one line per command, each label
+// cut short, and the whole thing capped, so a huge command can't bloat it.
+function summaryMessage(results, name, kb) {
+  const lines = [
+    `${summaryLine(results)} Full output is in the attached file ${name} (${kb} KB).`,
+    '',
+  ];
+  const MAX_LINES = 20;
+  results.slice(0, MAX_LINES).forEach((r, i) => {
+    const status = r.blocked ? 'BLOCKED' : r.res.timedOut ? 'timeout' : `exit ${r.res.code}`;
+    lines.push(`${i + 1}. [${status}] ${labelOf(r.code, 60).replace(/`/g, "'")}`);
   });
-  return parts.join('');
+  if (results.length > MAX_LINES) lines.push(`… and ${results.length - MAX_LINES} more (see the file).`);
+  return lines.join('\n');
 }
 
 // Full, untruncated log of every command in this turn.
@@ -801,7 +815,7 @@ const outDir = path.join(os.tmpdir(), 'deepseek-desk');
 function writeLog(results) {
   fs.mkdirSync(outDir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const file = path.join(outDir, `output-${stamp}.txt`);
+  const file = path.join(outDir, `command-output-${stamp}.txt`);
   const text = formatLog(results, stamp);
   fs.writeFileSync(file, text);
   return { file, bytes: Buffer.byteLength(text) };
@@ -851,24 +865,14 @@ async function maybeAgent() {
       results.push({ code: block.code, res });
     }
 
-    const inline = formatBatch(results);
-    if (inline.length <= INLINE_LIMIT) {
-      announce({ kind: 'deliver', count: results.length });
-      await deliver(inline);
-      return;
-    }
-    // Too big for a message: drop the full log in a temp file, attach it, and
-    // delete the file once the message has actually landed.
+    // Output always goes as an attached .txt file, never pasted into the chat:
+    // big outputs flooded the composer and got truncated or rejected. The
+    // message itself is just a short index of what ran.
     const { file, bytes } = writeLog(results);
     const kb = (bytes / 1024).toFixed(1);
     console.log('[batch] attach', file, bytes, 'bytes');
     announce({ kind: 'deliver', count: results.length, bytes });
-    // A blocked entry has no `res`; reading r.res.code here used to throw and
-    // lose the whole batch.
-    const codes = results.map((r, i) => `${i + 1}) ${r.blocked ? 'blocked' : r.res.code}`).join(', ');
-    const summary =
-      `${summaryLine(results)} Full output (${kb} KB, untruncated) is in the attached file.\n` +
-      `Exit codes: ${codes}.`;
+    const summary = summaryMessage(results, path.basename(file), kb);
     try {
       await deliver(summary, file);
       fs.unlink(file, () => {});

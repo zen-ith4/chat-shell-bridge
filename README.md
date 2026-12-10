@@ -41,8 +41,12 @@ message list renders nothing while the tab reports itself hidden.
 - **Agent** switch (left rail): every new reply's `bash` block is executed and its
   stdout/stderr/exit code are posted back to DeepSeek automatically, so the model can
   work in a loop — read a file, edit it, run a test, fix what failed.
-- All blocks in one reply are executed, then posted back as **one** combined message.
+- All blocks in one reply are executed, then posted back as **one** message: a short
+  index (one line per command) with the full stdout/stderr/exit codes in an attached
+  `command-output-*.txt` file. The temp file is deleted once DeepSeek accepts it.
   One reply = one request; that is what keeps DeepSeek from throttling the run.
+- While an attachment is still uploading, send is retried every 2 s (up to 3 min,
+  `DS_UPLOAD_WAIT`) instead of losing the batch; the header shows the wait.
 - If the message is not accepted (rate limit / "requests too frequent"), the app waits
   and retries with backoff instead of firing again, and shows the wait in the header.
 - The transcript is append-only: DeepSeek unmounts messages that scroll out of its
@@ -50,8 +54,8 @@ message list renders nothing while the tab reports itself hidden.
 - The message list only auto-scrolls while you are already at the bottom; scroll up and
   it stays put, with a **↓ Latest** button to jump back.
 - **Open DeepSeek window** raises the real Chrome tab.
-- Commands run in `$HOME` with a 120 s timeout and output capped at 4 000 characters
-  (9 000 for a combined batch).
+- Commands run in `$HOME` with a 120 s timeout. Manual **Run** output is capped at
+  4 000 characters; agent results always go out as the attached file above.
 
 Electron does all of it; there is no extra runtime beyond the Electron 44 already on
 the system.
