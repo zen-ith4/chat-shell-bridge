@@ -9,31 +9,66 @@ const MAX_OUT = 4000;
 const FULL_CAP = 200000;
 const INLINE_LIMIT = 6000;
 const TIMEOUT = 120000;
-const SHELL_LANGS = new Set(['bash', 'sh', 'shell', 'zsh', 'console', 'terminal', '']);
+// Only blocks the model explicitly labels as a shell. Unlabelled blocks are often
+// sample output or a config file, and `console` blocks mix "$ " prompts with
+// output; running either as bash is never what was meant.
+const SHELL_LANGS = new Set(['bash', 'sh', 'shell', 'zsh']);
 
-// The agent will happily run whatever bash the model writes, and a model in the
-// middle of a "disk is full" chat writes sudo commands. Those must never run
-// silently: they are blocked and reported back instead of executed.
+// The agent runs whatever bash the model writes. This denylist is a speed bump,
+// NOT a security boundary: the model reads files and web pages, so text planted
+// there can phrase a command past any pattern. It catches the obvious foot-guns
+// (a model in a "disk is full" chat writes sudo); real isolation needs a sandbox.
+const HOME_RE = String.raw`(~|\$\{?HOME\}?)`;
 const RISKY = [
-  { re: /(^|[\s;&|(])(sudo|doas|pkexec)\b/, why: 'needs root privileges' },
-  { re: /(^|[\s;&|(])su(\s|$)/, why: 'needs a login shell' },
-  { re: /(^|[\s;&|(])mkfs(\.\w+)?\b/, why: 'formats a filesystem' },
-  { re: /\bdd\b[^|;&]*\bof=\/dev\//, why: 'writes raw data to a device' },
+  { re: /(^|[\s;&|(`])(sudo|doas|pkexec|run0)\b/, why: 'needs root privileges' },
+  { re: /(^|[\s;&|(`])su(\s|$)/, why: 'needs a login shell' },
+  { re: /(^|[\s;&|(`])mkfs(\.\w+)?\b/, why: 'formats a filesystem' },
+  { re: /\bdd\b[^|;&\n]*\bof=\/dev\//, why: 'writes raw data to a device' },
   { re: /\b(fdisk|parted|sgdisk|wipefs|blkdiscard)\b/, why: 'changes partitions' },
   { re: /(^|\s)(>|>>)\s*\/etc\//, why: 'overwrites a file in /etc' },
   { re: /\btee\s+(-a\s+)?\/etc\//, why: 'overwrites a file in /etc' },
-  { re: /\b(sed|perl)\s+-i[^|;&]*\/etc\//, why: 'edits a file in /etc' },
-  { re: /\b(cp|mv|install|ln)\b[^|;&]*\s\/etc\//, why: 'changes a file in /etc' },
-  { re: /\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\s+)*(\/|~|\$HOME)(\s|$)/, why: 'deletes a root or home path' },
+  { re: /\b(sed|perl)\s+-i[^|;&\n]*\/etc\//, why: 'edits a file in /etc' },
+  { re: /\b(cp|mv|install|ln)\b[^|;&\n]*\s\/etc\//, why: 'changes a file in /etc' },
+  // rm of / , /* , ~ , ~/ , ~/* , $HOME, "${HOME}/*" ... with any flags, quoted or not
+  {
+    re: new RegExp(String.raw`\brm\s+(\S+\s+)*["']?(\/|${HOME_RE})["']?\/?\*?["']?(\s|$|[;&|)])`),
+    why: 'deletes a root or home path',
+  },
+  {
+    re: new RegExp(String.raw`\bfind\s+["']?(\/|${HOME_RE})["']?\/?["']?(\s[^|;&\n]*)?\s(-delete|-exec\s+rm)\b`),
+    why: 'deletes everything under a root or home path',
+  },
   { re: /\b(shutdown|reboot|poweroff|halt)\b/, why: 'powers off or reboots' },
   { re: /\bchmod\s+(-R\s+)?[0-7]{3,4}\s+\/(\s|$)/, why: 'changes root permissions' },
   { re: /\bchown\s+(-R\s+)?\S+\s+\/(\s|$)/, why: 'changes root ownership' },
   { re: /:\s*\(\s*\)\s*\{.*\}\s*;\s*:/, why: 'fork bomb' },
-  { re: /\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba)?sh\b/, why: 'pipes a download into a shell' },
+  {
+    re: /\b(curl|wget)\b[^\n;&]*\|\s*(sudo\s+)?((ba|z|da|k)?sh|python[0-9.]*|perl|ruby|node|php)\b/,
+    why: 'pipes a download into an interpreter',
+  },
+  {
+    re: /(^|[\s;&|(])(source|\.|(ba|z|da)?sh|python[0-9.]*)\s+<\(\s*(curl|wget)\b/,
+    why: 'runs a download through process substitution',
+  },
+  {
+    re: /\bbase64\s+(-d|--decode)\b[^\n;&]*\|\s*((ba|z|da)?sh|python[0-9.]*|perl)\b/,
+    why: 'runs hidden (encoded) code',
+  },
+  { re: /\beval\b[^\n]*\b(base64|xxd|openssl)\b/, why: 'evals hidden (encoded) code' },
 ];
 
+// Undo the cheapest disguises before matching: "\sudo", "/usr/bin/sudo" or a
+// line continuation would otherwise walk straight past the patterns above.
+function normalizeCmd(cmd) {
+  return String(cmd)
+    .replace(/\\\n/g, ' ')
+    .replace(/\\(?=[A-Za-z])/g, '')
+    .replace(/(^|[;&|(`\n])(\s*)["']?\/(?:[\w.+-]+\/)+([\w.+-]+)["']?(?=\s|$)/g, '$1$2$3');
+}
+
 function riskyReason(cmd) {
-  const hit = RISKY.find((r) => r.re.test(cmd));
+  const norm = normalizeCmd(cmd);
+  const hit = RISKY.find((r) => r.re.test(cmd) || r.re.test(norm));
   return hit ? hit.why : '';
 }
 const CDP_PORT = Number(process.env.DS_CDP_PORT || 9222);
@@ -49,17 +84,38 @@ let chromeChild = null;
 let agentOn = false;
 let busy = false;
 let state = { url: '', ready: false, generating: false, messages: [] };
-let handledHash = '';
-let stableTicks = 0;
+// The raw, in-order window DeepSeek currently has mounted. The agent reads this,
+// never the merged transcript: a remounted old reply can end up anywhere in the
+// transcript, but it can't fake being the newest message on screen.
+let rawMessages = [];
+// A reply may only run if a new turn was seen to start after the agent was
+// armed: we delivered a message, or DeepSeek's stop button appeared. An old
+// reply being remounted by the virtual list does neither.
+let pendingTurn = false;
+let turnPrevId = '';
 let lastSig = '';
-const seen = new Set();
-// Assistant replies that existed before the agent was armed. Without this the
-// virtual list can re-expose an old reply and its blocks run again as if new.
-const baselined = new Set();
+let stableTicks = 0;
 const cwd = process.env.HOME || '/home';
 
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
+
+// Is DeepSeek streaming? The stop square is the reliable signal. The loose
+// fallback (send button active while the composer is empty) also fires when a
+// file is attached and nothing is typed yet, so delivery uses the strict form.
+const generatingExpr = (strict) => `(() => {
+  const btn = document.querySelector('.ds-button.ds-button--primary.ds-button--circle');
+  if (!btn) return false;
+  const icon = btn.querySelector('svg path');
+  const d = icon ? icon.getAttribute('d') || '' : '';
+  if (d.startsWith('M2 4.88')) return true;${strict ? '\n  return false;' : ''}
+  const ta = document.querySelector('textarea[placeholder="Message DeepSeek"]');
+  const active = !String(btn.className).includes('ds-button--disabled');
+  const typed = !!(ta && ta.value.trim());
+  return active && !typed;
+})()`;
+const GENERATING = generatingExpr(false);
+const GENERATING_STRICT = generatingExpr(true);
 
 // Runs in the DeepSeek tab. String.raw keeps \n literal for the page.
 const EXTRACT = String.raw`(() => {
@@ -90,17 +146,17 @@ const EXTRACT = String.raw`(() => {
   return {
     url: location.href,
     ready: !!document.querySelector('textarea[placeholder="Message DeepSeek"]'),
-    generating: (() => {
-      const btn = document.querySelector('.ds-button.ds-button--primary.ds-button--circle');
-      if (!btn) return false;
-      const icon = btn.querySelector('svg path');
-      const d = icon ? icon.getAttribute('d') || '' : '';
-      // While a reply streams, the send arrow is replaced by a stop square.
-      if (d.startsWith('M2 4.88')) return true;
-      const ta = document.querySelector('textarea[placeholder="Message DeepSeek"]');
-      const active = !String(btn.className).includes('ds-button--disabled');
-      const typed = !!(ta && ta.value.trim());
-      return active && !typed;
+    generating: ${GENERATING},
+    // Is DeepSeek's message list scrolled to the end? If not, the last mounted
+    // message is an old one and must never be taken for the newest reply.
+    atBottom: (() => {
+      const first = document.querySelector('.ds-message');
+      let el = first && first.parentElement;
+      while (el && !(el.scrollHeight > el.clientHeight + 4 && /(auto|scroll)/.test(getComputedStyle(el).overflowY))) {
+        el = el.parentElement;
+      }
+      if (!el) return true;
+      return el.scrollHeight - el.scrollTop - el.clientHeight < 120;
     })(),
     notice: [...document.querySelectorAll('[role=alert],[class*=toast],[class*=Toast],[class*=dialog],[class*=Dialog]')]
       .map((el) => (el.innerText || '').trim())
@@ -144,7 +200,7 @@ function launchChrome() {
   if (!fs.existsSync(PROFILE)) {
     throw new Error(`Chrome profile not found: ${PROFILE}`);
   }
-  chromeChild = spawn(
+  const child = spawn(
     CHROME,
     [
       `--user-data-dir=${PROFILE}`,
@@ -162,33 +218,78 @@ function launchChrome() {
     ],
     { detached: true, stdio: 'ignore' }
   );
-  chromeChild.unref();
+  chromeChild = child;
+  // Without these, a missing binary is an unhandled 'error' that crashes the
+  // main process, and a Chrome the user closed is never relaunched because
+  // chromeChild stays set forever.
+  child.on('error', (e) => {
+    console.error('[chrome] failed to start:', e.message);
+    if (chromeChild === child) chromeChild = null;
+  });
+  child.on('exit', () => {
+    if (chromeChild === child) chromeChild = null;
+  });
+  child.unref();
 }
 
 async function ensureChrome() {
   if (await cdpUp()) return;
   launchChrome();
   for (let i = 0; i < 60; i++) {
+    await sleep(500);
     if (await cdpUp()) return;
-    await new Promise((r) => setTimeout(r, 500));
+    if (!chromeChild) throw new Error(`Chrome (${CHROME}) exited before opening its debug port`);
   }
   throw new Error('Chrome did not open its debug port');
+}
+
+// Errors that mean the socket itself is gone (closed, or a call never answered).
+// Only these make poll() drop the connection; a failed evaluate does not.
+function cdpDead(message) {
+  const e = new Error(message);
+  e.cdpDead = true;
+  return e;
 }
 
 function connect(wsUrl) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(wsUrl);
     let id = 0;
+    let opened = false;
     const pending = new Map();
+    // Every call gets a timeout, and a closed socket rejects everything still
+    // waiting. Before, a Chrome that went away left these promises pending
+    // forever, so deliver()/waitIdle() hung and `busy` never cleared.
+    const failAll = (why) => {
+      for (const { rej, timer } of pending.values()) {
+        clearTimeout(timer);
+        rej(cdpDead(why));
+      }
+      pending.clear();
+    };
     const api = {
-      send(method, params = {}) {
+      closed: false,
+      send(method, params = {}, timeoutMs = 20000) {
+        if (api.closed) return Promise.reject(cdpDead('CDP socket closed'));
         return new Promise((res, rej) => {
           const mid = ++id;
-          pending.set(mid, { res, rej });
-          ws.send(JSON.stringify({ id: mid, method, params }));
+          const timer = setTimeout(() => {
+            pending.delete(mid);
+            rej(cdpDead(`CDP ${method} timed out`));
+          }, timeoutMs);
+          pending.set(mid, { res, rej, timer });
+          try {
+            ws.send(JSON.stringify({ id: mid, method, params }));
+          } catch (e) {
+            clearTimeout(timer);
+            pending.delete(mid);
+            rej(cdpDead(String(e)));
+          }
         });
       },
       close() {
+        api.closed = true;
+        failAll('CDP socket closed');
         try {
           ws.close();
         } catch {}
@@ -202,13 +303,24 @@ function connect(wsUrl) {
         return;
       }
       if (msg.id && pending.has(msg.id)) {
-        const { res, rej } = pending.get(msg.id);
+        const { res, rej, timer } = pending.get(msg.id);
+        clearTimeout(timer);
         pending.delete(msg.id);
         msg.error ? rej(new Error(msg.error.message)) : res(msg.result);
       }
     });
-    ws.addEventListener('open', () => resolve(api));
-    ws.addEventListener('error', () => reject(new Error('CDP socket error')));
+    ws.addEventListener('open', () => {
+      opened = true;
+      resolve(api);
+    });
+    ws.addEventListener('close', () => {
+      api.closed = true;
+      failAll('CDP socket closed');
+      if (!opened) reject(cdpDead('CDP socket closed'));
+    });
+    ws.addEventListener('error', () => {
+      if (!opened) reject(cdpDead('CDP socket error'));
+    });
   });
 }
 
@@ -219,6 +331,7 @@ async function attachPage() {
     const r = await fetch(`${CDP}/json/new?${encodeURIComponent(URL)}`, { method: 'PUT' });
     page = await r.json();
   }
+  if (cdp) cdp.close(); // never leave the previous socket open behind us
   cdp = await connect(page.webSocketDebuggerUrl);
   await cdp.send('Page.enable').catch(() => {});
   const cur = await evalIn('location.href').catch(() => '');
@@ -264,22 +377,11 @@ async function countUsers() {
   return evalIn(`document.querySelectorAll('.fbb737a4').length`).catch(() => -1);
 }
 
-const GENERATING = `(() => {
-  const btn = document.querySelector('.ds-button.ds-button--primary.ds-button--circle');
-  if (!btn) return false;
-  const icon = btn.querySelector('svg path');
-  const d = icon ? icon.getAttribute('d') || '' : '';
-  if (d.startsWith('M2 4.88')) return true;
-  const ta = document.querySelector('textarea[placeholder="Message DeepSeek"]');
-  const active = !String(btn.className).includes('ds-button--disabled');
-  const typed = !!(ta && ta.value.trim());
-  return active && !typed;
-})()`;
-
-async function waitIdle(maxMs = 120000) {
+async function waitIdle(maxMs = 120000, strict = false) {
+  const expr = strict ? GENERATING_STRICT : GENERATING;
   const t0 = Date.now();
   while (Date.now() - t0 < maxMs) {
-    if (!(await evalIn(GENERATING).catch(() => false))) return true;
+    if (!(await evalIn(expr).catch(() => false))) return true;
     await sleep(1000);
   }
   return false;
@@ -320,7 +422,16 @@ async function attachFile(file) {
 
 // Sends one message and waits until it is visibly in the chat. Retries with
 // backoff instead of hammering the server (which is what got us throttled).
-async function deliver(text, file = null) {
+// One delivery at a time. The agent and the composer share DeepSeek's textarea;
+// two interleaved FILL/ENTER sequences garbled or dropped both messages.
+let sendChain = Promise.resolve();
+function deliver(text, file = null) {
+  const run = sendChain.then(() => deliverNow(text, file));
+  sendChain = run.catch(() => {});
+  return run;
+}
+
+async function deliverNow(text, file = null) {
   let backoff = 0;
   const name = file ? path.basename(file) : '';
   console.log('[deliver]', { file: name || null, chars: text.length });
@@ -330,7 +441,9 @@ async function deliver(text, file = null) {
 
     // Posting while the previous reply is still streaming makes DeepSeek drop
     // or duplicate turns. Wait for it to finish first.
-    if (!(await waitIdle())) throw new Error('DeepSeek stayed busy for 2 minutes');
+    // Strict when a file is involved: on a retry the chip is still in the
+    // composer, which the loose check reads as "streaming" for the full 2 min.
+    if (!(await waitIdle(120000, !!file))) throw new Error('DeepSeek stayed busy for 2 minutes');
 
     if (file && !(await attachmentChip(name))) {
       await attachFile(file);
@@ -346,6 +459,8 @@ async function deliver(text, file = null) {
     }
 
     const before = await countUsers();
+    const prev = lastAssistant(rawMessages);
+    const prevId = prev ? hashOf(prev) : '';
     const ok = await evalIn(FILL(text));
     if (!ok) throw new Error('Not signed in to DeepSeek');
     await sleep(120);
@@ -375,11 +490,15 @@ async function deliver(text, file = null) {
     }
     if (landed) {
       lastSendAt = Date.now();
+      // Whatever DeepSeek writes next is the answer to this message.
+      armTurn(prevId);
       return true;
     }
 
     const note = await noticeText();
-    const limited = LIMIT_RE.test(note) || LIMIT_RE.test(text);
+    // Only DeepSeek's own notice counts. Our message is command output, and
+    // "try again later" / "rate limit" in a log used to trigger a 2-minute backoff.
+    const limited = LIMIT_RE.test(note);
     backoff = limited ? Math.min(15000 * 2 ** (attempt - 1), 120000) : 6000 * attempt;
     console.warn('[deliver] not accepted', { attempt, limited, note: note.slice(0, 120), backoff });
     announce({
@@ -407,6 +526,10 @@ function runShell(cmd) {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: process.env,
     });
+    // Decode as a stream. chunk.toString() per chunk turned multi-byte UTF-8
+    // characters (Persian, emoji, box drawing) split across two chunks into U+FFFD.
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
     let out = '';
     let err = '';
     let truncated = false;
@@ -426,70 +549,114 @@ function runShell(cmd) {
       fullCut = true;
       return s.slice(0, FULL_CAP);
     };
-    child.stdout.on('data', (d) => {
-      const t = d.toString();
+    child.stdout.on('data', (t) => {
       out = cap(out + t);
       fullOut = keep(fullOut + t);
     });
-    child.stderr.on('data', (d) => {
-      const t = d.toString();
+    child.stderr.on('data', (t) => {
       err = cap(err + t);
       fullErr = keep(fullErr + t);
     });
-    const timer = setTimeout(() => {
-      try {
-        process.kill(-child.pid, 'SIGKILL');
-      } catch {}
-    }, TIMEOUT);
-    child.on('close', (code, signal) => {
+
+    let done = false;
+    let timedOut = false;
+    let grace = null;
+    const finish = (code, signal, spawnErr = null) => {
+      if (done) return;
+      done = true;
       clearTimeout(timer);
+      clearTimeout(grace);
+      // Background jobs may still hold the pipes: stop collecting, but keep
+      // draining so their writes don't fail with EPIPE.
+      for (const s of [child.stdout, child.stderr]) {
+        s.removeAllListeners('data');
+        s.resume();
+      }
+      if (spawnErr) {
+        err = fullErr = String(spawnErr);
+      }
       resolve({
-        code: code ?? `signal ${signal}`,
+        code: spawnErr ? 'spawn error' : timedOut ? 'timeout' : code ?? `signal ${signal}`,
         out,
         err,
         truncated,
         fullOut,
         fullErr,
         fullCut,
+        timedOut,
         ms: Date.now() - started,
       });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {}
+    }, TIMEOUT);
+    // 'close' waits for every holder of the pipes. A backgrounded server
+    // (`cmd &`) made every such command take the full 120 s, and a daemon that
+    // left the process group (setsid) kept them open forever, so the agent
+    // stayed busy for good. Once bash itself exits, give output a moment to
+    // drain and move on.
+    child.on('exit', (code, signal) => {
+      grace = setTimeout(() => finish(code, signal), 1500);
     });
-    child.on('error', (e) => {
-      clearTimeout(timer);
-      resolve({
-        code: 'spawn error',
-        out: '',
-        err: String(e),
-        truncated,
-        fullOut,
-        fullErr,
-        fullCut,
-        ms: Date.now() - started,
-      });
-    });
+    child.on('close', (code, signal) => finish(code, signal));
+    child.on('error', (e) => finish(null, null, e));
   });
 }
 
+// A fence longer than any backtick run inside the text, so output that itself
+// contains ``` can't close the block early and spill into the message.
 function fence(text) {
-  const longest = Math.max(0, ...[...text.matchAll(/`+/g)].map((m) => m[0].length));
+  const longest = Math.max(0, ...[...String(text).matchAll(/`+/g)].map((m) => m[0].length));
   return '`'.repeat(Math.max(3, longest + 1));
+}
+
+function inlineCode(s) {
+  const t = String(s).replace(/\n/g, ' ');
+  const longest = Math.max(0, ...[...t.matchAll(/`+/g)].map((m) => m[0].length));
+  const f = '`'.repeat(longest + 1);
+  return longest ? `${f} ${t} ${f}` : `${f}${t}${f}`;
+}
+
+function fenced(label, text) {
+  const f = fence(text);
+  return `\n\n${label}:\n${f}\n${text}\n${f}`;
 }
 
 function formatResult(r) {
   let body = `Command finished in ${r.ms}ms with exit code ${r.code}.`;
+  if (r.timedOut) body += `\n(Killed after the ${TIMEOUT / 1000}s timeout.)`;
   if (r.truncated) body += `\n(Output truncated to ${MAX_OUT} chars.)`;
-  const f = fence('');
-  if (r.out) body += `\n\nstdout:\n${f}\n${r.out}\n${f}`;
-  if (r.err) body += `\n\nstderr:\n${f}\n${r.err}\n${f}`;
+  if (r.out) body += fenced('stdout', r.out);
+  if (r.err) body += fenced('stderr', r.err);
   if (!r.out && !r.err) body += '\n\n(no stdout/stderr — the command produced no output)';
   return body;
 }
 
+// Identity of a message: role, visible text and code. Thinking is left out on
+// purpose: its innerText changes when the block is collapsed or re-rendered, and
+// a changed hash made the same reply look new, so its commands ran again.
 const hashOf = (m) =>
   crypto
     .createHash('sha1')
-    .update(m.role + '|' + m.text + '|' + (m.thinking || '') + '|' + JSON.stringify(m.blocks))
+    .update(m.role + '|' + m.text + '|' + JSON.stringify(m.blocks))
     .digest('hex');
+
+function lastAssistant(list) {
+  for (let i = list.length - 1; i >= 0; i--) if (list[i].role === 'assistant') return list[i];
+  return null;
+}
+
+// A new turn has started; prevId is the reply that was newest before it, which
+// therefore can't be the answer.
+function armTurn(prevId) {
+  pendingTurn = true;
+  turnPrevId = prevId;
+  lastSig = '';
+  stableTicks = 0;
+}
 const announce = (e) => ui?.webContents.send('activity', e);
 
 // DeepSeek unmounts messages that scroll out of view, so the raw DOM list is a
@@ -497,6 +664,24 @@ const announce = (e) => ui?.webContents.send('activity', e);
 // visible into it, and update the last assistant bubble in place while it streams.
 let transcript = [];
 let chatKey = '';
+
+const codeOf = (m) => (m.blocks || []).map((b) => b.code).join('\n');
+const prefixRel = (x, y) => x.startsWith(y) || y.startsWith(x);
+
+// Is m an earlier/later frame of the same streaming assistant bubble as last?
+// Text and code must both be compatible, and they must actually overlap: two
+// code-only replies have empty text, and '' is a prefix of everything, which
+// used to make any two of them "the same bubble" and overwrite one another.
+function sameBubble(last, m) {
+  if (!last || last.role !== 'assistant' || m.role !== 'assistant') return false;
+  const a = last.text || '';
+  const b = m.text || '';
+  const ca = codeOf(last);
+  const cb = codeOf(m);
+  if (!prefixRel(a, b) || !prefixRel(ca, cb)) return false;
+  const justStarted = (!a && !ca) || (!b && !cb);
+  return justStarted || (a && b) || (ca && cb);
+}
 
 function mergeTranscript(incoming, url) {
   const key = (String(url || '').match(/\/a\/chat\/s\/([0-9a-f-]+)/) || [])[1] || 'new';
@@ -506,28 +691,34 @@ function mergeTranscript(incoming, url) {
     transcript = [];
   }
   chatKey = key;
-  const seenKeys = new Set(transcript.map(hashOf));
 
-  for (const m of incoming) {
-    const key2 = hashOf(m);
+  // Messages DeepSeek remounts *above* the first one we already know (the user
+  // scrolled up) belong before it, not at the end of the thread.
+  const ids = transcript.map(hashOf);
+  const firstKnown = incoming.findIndex((m) => ids.includes(hashOf(m)));
+  let start = 0;
+  if (firstKnown > 0) {
+    const at = ids.indexOf(hashOf(incoming[firstKnown]));
+    const older = incoming.slice(0, firstKnown).filter((m) => !ids.includes(hashOf(m)));
+    transcript.splice(at, 0, ...older);
+    start = firstKnown;
+  }
+
+  const seenIds = new Set(transcript.map(hashOf));
+  for (const m of incoming.slice(start)) {
+    const id = hashOf(m);
+    if (seenIds.has(id)) continue;
     const last = transcript[transcript.length - 1];
-    const sameBubble =
-      last &&
-      last.role === 'assistant' &&
-      m.role === 'assistant' &&
-      (m.text.startsWith(last.text) || last.text.startsWith(m.text));
-
-    if (sameBubble) {
-      if (key2 !== hashOf(last)) transcript[transcript.length - 1] = m;
+    if (sameBubble(last, m)) {
+      // Keep the longer frame; a shorter one is an earlier state of the stream.
+      if (m.text.length + codeOf(m).length >= last.text.length + codeOf(last).length) {
+        transcript[transcript.length - 1] = m;
+      }
+      seenIds.add(id);
       continue;
     }
-    if (seenKeys.has(key2)) continue;
-
-    // A shorter/earlier variant of the same streaming reply: ignore it.
-    if (last && last.role === 'assistant' && m.role === 'assistant' && last.text.startsWith(m.text)) continue;
-
     transcript.push(m);
-    seenKeys.add(key2);
+    seenIds.add(id);
   }
   return transcript;
 }
@@ -543,28 +734,28 @@ function labelOf(code, max = 90) {
   return pick.length > max ? pick.slice(0, max - 1) + '…' : pick;
 }
 
+function summaryLine(results) {
+  const blocked = results.filter((r) => r.blocked).length;
+  const ran = results.length - blocked;
+  return blocked
+    ? `${ran} command${ran === 1 ? '' : 's'} finished, ${blocked} blocked.`
+    : `All ${results.length} command${results.length === 1 ? '' : 's'} finished.`;
+}
+
 // One message with every result, instead of N messages one after another —
 // the burst is what made DeepSeek throttle us mid-run.
 function formatBatch(results) {
-  const blocked = results.filter((r) => r.blocked).length;
-  const ran = results.length - blocked;
-  const parts = [
-    blocked
-      ? `${ran} command${ran === 1 ? '' : 's'} finished, ${blocked} blocked.`
-      : `All ${results.length} command${results.length === 1 ? '' : 's'} finished.`,
-  ];
+  const parts = [summaryLine(results)];
   results.forEach((r, i) => {
+    const head = `\n\n### ${i + 1}. ${inlineCode(labelOf(r.code))}\n`;
     if (r.blocked) {
-      parts.push(
-        `\n\n### ${i + 1}. \`${labelOf(r.code)}\`\n` +
-          `BLOCKED — ${r.blocked}. Not executed; a human has to run this.`
-      );
+      parts.push(head + `BLOCKED — ${r.blocked}. Not executed; a human has to run this.`);
       return;
     }
-    const f = fence('');
-    let body = `\n\n### ${i + 1}. \`${labelOf(r.code)}\`\nexit ${r.res.code} in ${r.res.ms}ms`;
-    if (r.res.fullOut) body += `\n\nstdout:\n${f}\n${r.res.fullOut}\n${f}`;
-    if (r.res.fullErr) body += `\n\nstderr:\n${f}\n${r.res.fullErr}\n${f}`;
+    let body = head + `exit ${r.res.code} in ${r.res.ms}ms`;
+    if (r.res.timedOut) body += ` (killed after the ${TIMEOUT / 1000}s timeout)`;
+    if (r.res.fullOut) body += fenced('stdout', r.res.fullOut);
+    if (r.res.fullErr) body += fenced('stderr', r.res.fullErr);
     if (!r.res.fullOut && !r.res.fullErr) body += '\n\n(no output)';
     if (r.res.fullCut) body += `\n(output cut at ${FULL_CAP} chars)`;
     parts.push(body);
@@ -617,46 +808,37 @@ function writeLog(results) {
 }
 
 async function maybeAgent() {
-  if (!agentOn || busy || !state.ready || state.generating) return;
-  const msgs = state.messages;
-  const msg = [...msgs].reverse().find((m) => m.role === 'assistant' && (m.text || m.blocks.length));
-  if (!msg || !msg.blocks.length) return;
+  if (!agentOn || busy || !pendingTurn || !state.ready || state.generating) return;
+  // Scrolled up in DeepSeek: the last mounted message is an old one.
+  if (state.atBottom === false) return;
 
-  // Only an answer to the newest user turn is new work. DeepSeek's virtual list
-  // unmounts and remounts old messages; without this an old reply's commands
-  // run again as if the model had just written them.
-  let lastUser = -1;
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    if (msgs[i].role === 'user') {
-      lastUser = i;
-      break;
-    }
-  }
-  if (msgs.lastIndexOf(msg) <= lastUser) return;
-  if (baselined.has(hashOf(msg))) return;
-
+  // Only the newest message actually on screen, in DeepSeek's own order, can be
+  // the reply to the turn we are waiting for.
+  const msg = rawMessages[rawMessages.length - 1];
+  if (!msg || msg.role !== 'assistant') return;
   const sig = hashOf(msg);
+  if (sig === turnPrevId) return; // still the reply from before this turn
+
   if (sig === lastSig) stableTicks++;
   else {
     lastSig = sig;
     stableTicks = 0;
     return;
   }
-  // Wait for the reply to stop changing: two 1s ticks, no streaming, no stop icon.
-  if (stableTicks < 2 || sig === handledHash) return;
+  // Wait for the reply to stop changing: three ticks (~2.4 s), no stop icon.
+  if (stableTicks < 3) return;
 
+  // This turn is answered, whatever it contains. Nothing in it can run twice.
+  pendingTurn = false;
   const blocks = msg.blocks.filter((b) => SHELL_LANGS.has(b.lang) && b.code);
   if (!blocks.length) return;
 
-  handledHash = sig;
-  baselined.add(sig);
   busy = true;
+  const results = [];
   try {
-    const results = [];
+    // Every block runs, including a command the model repeats in one reply
+    // (e.g. the same test before and after an edit).
     for (const block of blocks) {
-      const key = `${sig}:${block.code}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
       const why = riskyReason(block.code);
       if (why) {
         announce({ kind: 'blocked', code: block.code, why });
@@ -668,36 +850,42 @@ async function maybeAgent() {
       announce({ kind: 'end', code: block.code, result: res });
       results.push({ code: block.code, res });
     }
-    if (!results.length) return;
 
     const inline = formatBatch(results);
     if (inline.length <= INLINE_LIMIT) {
       announce({ kind: 'deliver', count: results.length });
       await deliver(inline);
-    } else {
-      // Too big for a message: drop the full log in a temp file, attach it, and
-      // delete the file once the message has actually landed.
-      const { file, bytes } = writeLog(results);
-      const kb = (bytes / 1024).toFixed(1);
-      console.log('[batch] attach', file, bytes, 'bytes');
-      announce({ kind: 'deliver', count: results.length, bytes });
-      const codes = results.map((r, i) => `${i + 1}) ${r.res.code}`).join(', ');
-      const summary =
-        `All ${results.length} command${results.length === 1 ? '' : 's'} finished. ` +
-        `Full output (${kb} KB, untruncated) is in the attached file.\n` +
-        `Exit codes: ${codes}.`;
-      try {
-        await deliver(summary, file);
-        fs.unlink(file, () => {});
-        announce({ kind: 'file', bytes });
-      } catch (e) {
-        // Keep the file if it never made it, so nothing is silently lost.
-        announce({ kind: 'error', message: `${e.message} (log kept at ${file})` });
-        throw e;
-      }
+      return;
+    }
+    // Too big for a message: drop the full log in a temp file, attach it, and
+    // delete the file once the message has actually landed.
+    const { file, bytes } = writeLog(results);
+    const kb = (bytes / 1024).toFixed(1);
+    console.log('[batch] attach', file, bytes, 'bytes');
+    announce({ kind: 'deliver', count: results.length, bytes });
+    // A blocked entry has no `res`; reading r.res.code here used to throw and
+    // lose the whole batch.
+    const codes = results.map((r, i) => `${i + 1}) ${r.blocked ? 'blocked' : r.res.code}`).join(', ');
+    const summary =
+      `${summaryLine(results)} Full output (${kb} KB, untruncated) is in the attached file.\n` +
+      `Exit codes: ${codes}.`;
+    try {
+      await deliver(summary, file);
+      fs.unlink(file, () => {});
+      announce({ kind: 'file', bytes });
+    } catch (e) {
+      // Keep the file if it never made it, so nothing is silently lost.
+      e.message = `${e.message} (log kept at ${file})`;
+      throw e;
     }
   } catch (e) {
-    announce({ kind: 'error', message: e.message });
+    let message = e.message;
+    if (results.length && !/log kept at/.test(message)) {
+      try {
+        message += ` (log kept at ${writeLog(results).file})`;
+      } catch {}
+    }
+    announce({ kind: 'error', message });
   } finally {
     busy = false;
   }
@@ -707,18 +895,35 @@ async function maybeAgent() {
 let lastPollOk = 0;
 async function poll() {
   try {
-    if (!cdp) {
+    if (!cdp || cdp.closed) {
       await ensureChrome();
       await attachPage();
     }
     const s = await evalIn(EXTRACT);
-    const messages = mergeTranscript(s.messages || [], s.url);
+    const raw = s.messages || [];
+    const prevChat = chatKey;
+    const messages = mergeTranscript(raw, s.url);
+    // Switched to another conversation: whatever we were waiting for is moot.
+    if (chatKey !== prevChat && prevChat !== 'new') pendingTurn = false;
+    // A reply that starts streaming is a new turn, even one typed in Chrome.
+    if (s.generating && !state.generating && !pendingTurn) {
+      const prev = lastAssistant(rawMessages);
+      armTurn(prev ? hashOf(prev) : '');
+    }
+    rawMessages = raw;
     state = { ...s, messages };
     lastPollOk = Date.now();
     ui?.webContents.send('state', { ...state, connected: true });
-    await maybeAgent();
+    // Not awaited: commands take minutes and the UI must keep updating meanwhile.
+    maybeAgent().catch((e) => announce({ kind: 'error', message: e.message }));
   } catch (e) {
-    cdp = null; // reconnect on next tick
+    // Only drop the socket if it is really gone. A page navigation makes one
+    // evaluate fail ("context destroyed"); tearing down the connection for that
+    // leaked a socket per hiccup and broke a delivery in flight.
+    if (!cdp || cdp.closed || e.cdpDead) {
+      cdp?.close();
+      cdp = null;
+    }
     if (Date.now() - lastPollOk > 4000) {
       // Tell the UI, instead of leaving a stale "connected" badge on screen.
       ui?.webContents.send('state', {
@@ -732,16 +937,24 @@ async function poll() {
   }
 }
 
+// Sequential instead of setInterval: an async poll that outlived 800 ms
+// overlapped the next one, which could open a second CDP socket and tab.
+async function pollLoop() {
+  for (;;) {
+    const t0 = Date.now();
+    await poll();
+    await sleep(Math.max(0, 800 - (Date.now() - t0)));
+  }
+}
+
 // ------------------------------------------------------------------- ipc -----
 ipcMain.handle('chat:send', async (_e, text) => {
   await sendToDeepSeek(text);
   return true;
 });
 ipcMain.handle('chat:new', async () => {
-  // `seen` and `baselined` intentionally survive: an old reply reappearing in
-  // the new chat's DOM must not be re-executed.
+  pendingTurn = false;
   lastSig = '';
-  handledHash = '';
   stableTicks = 0;
   await cdp?.send('Page.navigate', { url: URL }).catch(() => {});
   return true;
@@ -759,12 +972,10 @@ ipcMain.handle('driver:show', async () => {
 ipcMain.handle('agent:set', (_e, on) => {
   agentOn = !!on;
   if (agentOn) {
-    // Everything already on screen is history, not a request. Baseline it so
-    // arm/ disarm/ virtual-list reshuffles can never replay old commands.
-    for (const m of state.messages) if (m.role === 'assistant') baselined.add(hashOf(m));
-    const msg = [...state.messages].reverse().find((m) => m.role === 'assistant');
-    handledHash = msg ? hashOf(msg) : '';
-    lastSig = handledHash;
+    // Everything already on screen, including a reply still streaming, is
+    // history. Only a turn that starts after this point is new work.
+    pendingTurn = false;
+    lastSig = '';
     stableTicks = 0;
     announce({ kind: 'armed', cwd });
   }
@@ -809,8 +1020,7 @@ function createUI() {
 app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
   createUI();
-  setInterval(poll, 800);
-  poll();
+  pollLoop();
 });
 
 app.on('window-all-closed', () => app.quit());
